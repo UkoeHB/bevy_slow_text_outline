@@ -6,7 +6,7 @@ use bevy::sprite::Anchor;
 use bevy::sprite_render::{
     ExtractedSlice, ExtractedSlices, ExtractedSprite, ExtractedSpriteKind, ExtractedSprites,
 };
-use bevy::text::{PositionedGlyph, TextBounds, TextLayoutInfo};
+use bevy::text::{EditableText, PositionedGlyph, TextBounds, TextLayoutInfo};
 use bevy::ui::ComputedStackIndex;
 use bevy::ui_render::{
     stack_z_offsets, ExtractedGlyph, ExtractedUiItem, ExtractedUiNode, ExtractedUiNodes, UiCameraMap,
@@ -16,16 +16,37 @@ use crate::prelude::TextOutline;
 
 //-------------------------------------------------------------------------------------------------------------------
 
+fn calculate_text_scroll_clip(
+    editable_text: Option<&EditableText>,
+    maybe_clip: Option<&CalculatedClip>,
+    uinode: &ComputedNode,
+    global_transform: &UiGlobalTransform,
+) -> Option<CalculatedClip>
+{
+    if editable_text.is_some() {
+        Some(
+            maybe_clip
+                .cloned()
+                .unwrap_or_default()
+                .with_rect(uinode.content_box(), global_transform),
+        )
+    } else {
+        maybe_clip.cloned()
+    }
+}
+
+//-------------------------------------------------------------------------------------------------------------------
+
 fn spawn_text_outline_shadows<G>(
     start: &mut usize,
+    glyphs: &mut Vec<G>,
     scale_factor: f32,
     max_width: u16,
     outline: &TextOutline,
     text_layout_info: &TextLayoutInfo,
     aa_cache: &mut Vec<G>,
     make_glyph: impl Fn(LinearRgba, Vec2, Vec2, Rect) -> G,
-    mut add_glyph: impl FnMut(G),
-    mut add_batch: impl FnMut(LinearRgba, AssetId<Image>, usize, usize),
+    mut add_batch: impl FnMut(LinearRgba, AssetId<Image>, usize, usize, &mut Vec<G>),
 )
 {
     let preclamped_width = (outline.width * scale_factor).ceil() as i32;
@@ -56,7 +77,7 @@ fn spawn_text_outline_shadows<G>(
                     aa_cache.push(aa_glyph);
                 } else {
                     let glyph = (make_glyph)(color, offset, *position, rect);
-                    (add_glyph)(glyph);
+                    glyphs.push(glyph);
                     len += 1;
                 }
             } // y offset
@@ -68,18 +89,18 @@ fn spawn_text_outline_shadows<G>(
             .is_none_or(|info| info.atlas_info.texture != atlas_info.texture)
         {
             if len > 0 {
-                (add_batch)(color, atlas_info.texture, *start, len);
+                (add_batch)(color, atlas_info.texture, *start, len, glyphs);
                 *start += len;
                 len = 0;
             }
 
             let aa_len = aa_cache.len();
             for aa_glyph in aa_cache.drain(..) {
-                (add_glyph)(aa_glyph);
+                glyphs.push(aa_glyph);
             }
 
             if aa_len > 0 {
-                (add_batch)(aa_color, atlas_info.texture, *start, aa_len);
+                (add_batch)(aa_color, atlas_info.texture, *start, aa_len, glyphs);
                 *start += aa_len;
             }
         }
@@ -100,7 +121,7 @@ pub fn extract_ui_text_outlines(
     mut aa_glyph_cache: Local<Vec<ExtractedGlyph>>,
     mut commands: Commands,
     max_width: Res<TextOutlineMaxWidth>,
-    mut extracted_uinodes: ResMut<ExtractedUiNodes>,
+    extracted_uinodes: ResMut<ExtractedUiNodes>,
     uinode_query: Extract<
         Query<(
             Entity,
@@ -112,6 +133,7 @@ pub fn extract_ui_text_outlines(
             Option<&CalculatedClip>,
             &TextLayoutInfo,
             &TextOutline,
+            Option<&EditableText>,
         )>,
     >,
     camera_map: Extract<UiCameraMap>,
@@ -119,10 +141,12 @@ pub fn extract_ui_text_outlines(
 {
     aa_glyph_cache.clear();
     let max_width = max_width.max_width;
-    let mut start = extracted_uinodes.glyphs.len();
-    let ExtractedUiNodes { glyphs, uinodes, .. } = &mut *extracted_uinodes;
-
+    let extracted_uinodes = extracted_uinodes.into_inner();
     let mut camera_mapper = camera_map.get_mapper();
+
+    let mut glyphs = vec![];
+    let mut start = 0;
+
     for (
         entity,
         uinode,
@@ -130,10 +154,14 @@ pub fn extract_ui_text_outlines(
         stack_index,
         global_transform,
         inherited_visibility,
-        clip,
+        maybe_clip,
         text_layout_info,
         outline,
-    ) in &uinode_query
+        editable_text,
+    ) in extracted_uinodes
+        .changed
+        .iter()
+        .flat_map(|main_entity| uinode_query.get(main_entity.entity()).ok())
     {
         // Skip if not visible or if size is set to zero (e.g. when a parent is set to `Display::None`)
         if !inherited_visibility.get() || uinode.is_empty() || outline.width == 0.0 {
@@ -144,10 +172,16 @@ pub fn extract_ui_text_outlines(
             continue;
         };
 
-        let transform = Affine2::from(*global_transform) * Affine2::from_translation(-0.5 * uinode.size());
+        let transform = Affine2::from(*global_transform)
+            * Affine2::from_translation(
+                uinode.content_box().min - editable_text.map_or(Vec2::ZERO, |text| text.viewport.offset),
+            );
+
+        let clip = calculate_text_scroll_clip(editable_text, maybe_clip, uinode, global_transform);
 
         spawn_text_outline_shadows::<ExtractedGlyph>(
             &mut start,
+            &mut glyphs,
             1.0 / uinode.inverse_scale_factor(),
             max_width,
             outline,
@@ -159,20 +193,22 @@ pub fn extract_ui_text_outlines(
                 // offset).extend(0.));
                 ExtractedGlyph { color, translation: position + offset, rect }
             },
-            |glyph| {
-                glyphs.push(glyph);
-            },
-            |_color, image, start, len| {
-                uinodes.push(ExtractedUiNode {
-                    render_entity: commands.spawn(TemporaryRenderEntity).id(),
-                    z_order: **stack_index as f32 + stack_z_offsets::TEXT,
-                    image,
-                    clip: clip.map(|clip| clip.clip),
-                    extracted_camera_entity,
-                    transform,
-                    item: ExtractedUiItem::Glyphs { range: start..(start + len) },
-                    main_entity: entity.into(),
-                });
+            |_color, image, _start, _len, glyphs| {
+                extracted_uinodes
+                    .uinodes
+                    .entry(entity.into())
+                    .or_insert_with(|| (extracted_camera_entity, Default::default()))
+                    .1
+                    .insert(
+                        commands.spawn_empty().id(),
+                        ExtractedUiNode {
+                            transform,
+                            z_order: **stack_index as f32 + stack_z_offsets::TEXT,
+                            image,
+                            clip: clip.clone(),
+                            item: ExtractedUiItem::Glyphs { glyphs: std::mem::take(glyphs) },
+                        },
+                    );
             },
         );
     }
@@ -181,6 +217,8 @@ pub fn extract_ui_text_outlines(
 //-------------------------------------------------------------------------------------------------------------------
 
 pub fn extract_2d_text_outlines(
+    mut moved_sprites_cache: Local<Vec<ExtractedSprite>>,
+    mut moved_slices_cache: Local<Vec<ExtractedSlice>>,
     mut aa_slice_cache: Local<Vec<ExtractedSlice>>,
     mut commands: Commands,
     max_width: Res<TextOutlineMaxWidth>,
@@ -199,24 +237,33 @@ pub fn extract_2d_text_outlines(
     >,
 )
 {
+    // In bevy v0.20 `extract_text2d_sprite` clears the extracted slices and sprites so we need to patch in our
+    // shadow sprites after text has been extracted.
+    moved_sprites_cache.append(&mut extracted_sprites.sprites);
+    moved_slices_cache.append(&mut extracted_slices.slices);
+
     aa_slice_cache.clear();
     let max_width = max_width.max_width;
-    let mut start = extracted_slices.slices.len();
+    let mut start = 0;
 
     for (main_entity, view_visibility, text_layout_info, text_bounds, anchor, global_transform, outline) in
         text2d_query.iter()
     {
-        let scale_factor = text_layout_info.scale_factor;
-        let inverse_scale_factor = scale_factor.recip();
-        let scaling = GlobalTransform::from_scale(Vec3::new(inverse_scale_factor, -inverse_scale_factor, 1.));
-
         if !view_visibility.get() || outline.width == 0.0 {
             continue;
         }
 
+        let scale_factor = text_layout_info.scale_factor;
+        let inverse_scale_factor = scale_factor.recip();
+        let scaling = GlobalTransform::from_scale(Vec3::new(inverse_scale_factor, -inverse_scale_factor, 1.));
+
         let size = Vec2::new(
-            text_bounds.width.unwrap_or(text_layout_info.size.x),
-            text_bounds.height.unwrap_or(text_layout_info.size.y),
+            text_bounds
+                .width
+                .unwrap_or(text_layout_info.size.x * inverse_scale_factor),
+            text_bounds
+                .height
+                .unwrap_or(text_layout_info.size.y * inverse_scale_factor),
         );
 
         let top_left = (Anchor::TOP_LEFT.as_vec() - anchor.as_vec()) * size;
@@ -224,6 +271,7 @@ pub fn extract_2d_text_outlines(
 
         spawn_text_outline_shadows::<ExtractedSlice>(
             &mut start,
+            &mut extracted_slices.slices,
             scale_factor,
             max_width,
             outline,
@@ -234,24 +282,33 @@ pub fn extract_2d_text_outlines(
                 rect,
                 size: rect.size(),
             },
-            |glyph| {
-                extracted_slices.slices.push(glyph);
-            },
-            |color, image, start, len| {
-                let render_entity = commands.spawn(TemporaryRenderEntity).id();
+            |color, image, start, len, _glyphs| {
+                let render_entity = commands.spawn(TemporaryRenderEntity::default()).id();
                 extracted_sprites.sprites.push(ExtractedSprite {
                     main_entity,
                     render_entity,
                     transform,
                     color,
                     image_handle_id: image,
-                    flip_x: false,
                     flip_y: true,
                     kind: ExtractedSpriteKind::Slices { indices: start..(start + len) },
                 });
             },
         );
     }
+
+    // Now we can put back the text sprites.
+    let adjustment = extracted_slices.slices.len();
+    for extracted in moved_sprites_cache.iter_mut() {
+        match &mut extracted.kind {
+            ExtractedSpriteKind::Single { .. } => (),
+            ExtractedSpriteKind::Slices { indices } => {
+                *indices = (indices.start + adjustment)..(indices.end + adjustment);
+            }
+        }
+    }
+    extracted_sprites.sprites.append(&mut moved_sprites_cache);
+    extracted_slices.slices.append(&mut moved_slices_cache);
 }
 
 //-------------------------------------------------------------------------------------------------------------------

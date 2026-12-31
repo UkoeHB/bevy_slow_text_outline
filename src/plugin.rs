@@ -1,6 +1,6 @@
 use bevy::prelude::*;
 use bevy::render::RenderApp;
-use bevy::sprite_render::{extract_text2d_sprite, SpriteSystems};
+use bevy::sprite_render::extract_text2d_sprite;
 use bevy::ui_render::RenderUiSystems;
 
 use crate::text_outline_rendering::{extract_2d_text_outlines, extract_ui_text_outlines, TextOutlineMaxWidth};
@@ -31,9 +31,8 @@ impl Plugin for SlowTextOutlinePlugin
             )
             .add_systems(
                 ExtractSchedule,
-                extract_2d_text_outlines
-                    .after(SpriteSystems::ExtractSprites)
-                    .before(extract_text2d_sprite),
+                extract_2d_text_outlines.after(extract_text2d_sprite), /* bevy v0.20 hack because this clears
+                                                                        * extracted sprites/slices */
             );
     }
 }
