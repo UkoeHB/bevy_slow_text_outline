@@ -26,6 +26,7 @@ The current implementation is naive and has catastrophic performance degredation
 
 | `bevy` | `bevy_slow_text_outline` |
 |-------|---------------------------|
+| 0.20  | 0.6                       |
 | 0.19  | 0.5                       |
 | 0.18  | 0.4                       |
 | 0.17  | 0.3                       |
