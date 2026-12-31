@@ -1,7 +1,6 @@
 use bevy::prelude::*;
 use bevy::render::RenderApp;
-use bevy::sprite::SpriteSystems;
-use bevy::sprite_render::extract_text2d_sprite;
+use bevy::sprite_render::{extract_text2d_sprite, SpriteSystems};
 use bevy::ui_render::RenderUiSystems;
 
 use crate::text_outline_rendering::{extract_2d_text_outlines, extract_ui_text_outlines, TextOutlineMaxWidth};

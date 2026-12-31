@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.0
+
+- Update to bevy v0.19.
+
 ## 0.4.0
 
 - Update to bevy v0.18.

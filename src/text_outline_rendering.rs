@@ -7,10 +7,10 @@ use bevy::sprite_render::{
     ExtractedSlice, ExtractedSlices, ExtractedSprite, ExtractedSpriteKind, ExtractedSprites,
 };
 use bevy::text::{PositionedGlyph, TextBounds, TextLayoutInfo};
+use bevy::ui::ComputedStackIndex;
 use bevy::ui_render::{
     stack_z_offsets, ExtractedGlyph, ExtractedUiItem, ExtractedUiNode, ExtractedUiNodes, UiCameraMap,
 };
-use bevy::window::PrimaryWindow;
 
 use crate::prelude::TextOutline;
 
@@ -22,7 +22,6 @@ fn spawn_text_outline_shadows<G>(
     max_width: u16,
     outline: &TextOutline,
     text_layout_info: &TextLayoutInfo,
-    texture_atlases: &Assets<TextureAtlasLayout>,
     aa_cache: &mut Vec<G>,
     make_glyph: impl Fn(LinearRgba, Vec2, Vec2, Rect) -> G,
     mut add_glyph: impl FnMut(G),
@@ -39,11 +38,7 @@ fn spawn_text_outline_shadows<G>(
     let mut len = 0;
 
     for (i, PositionedGlyph { position, atlas_info, .. }) in text_layout_info.glyphs.iter().enumerate() {
-        let rect = texture_atlases
-            .get(atlas_info.texture_atlas)
-            .unwrap()
-            .textures[atlas_info.location.glyph_index]
-            .as_rect();
+        let rect = atlas_info.rect;
 
         for offset_x in -width..=width {
             // Adjust height to follow a radial pattern.
@@ -106,12 +101,12 @@ pub fn extract_ui_text_outlines(
     mut commands: Commands,
     max_width: Res<TextOutlineMaxWidth>,
     mut extracted_uinodes: ResMut<ExtractedUiNodes>,
-    texture_atlases: Extract<Res<Assets<TextureAtlasLayout>>>,
     uinode_query: Extract<
         Query<(
             Entity,
             &ComputedNode,
             &ComputedUiTargetCamera,
+            &ComputedStackIndex,
             &UiGlobalTransform,
             &InheritedVisibility,
             Option<&CalculatedClip>,
@@ -128,8 +123,17 @@ pub fn extract_ui_text_outlines(
     let ExtractedUiNodes { glyphs, uinodes, .. } = &mut *extracted_uinodes;
 
     let mut camera_mapper = camera_map.get_mapper();
-    for (entity, uinode, target, global_transform, inherited_visibility, clip, text_layout_info, outline) in
-        &uinode_query
+    for (
+        entity,
+        uinode,
+        target,
+        stack_index,
+        global_transform,
+        inherited_visibility,
+        clip,
+        text_layout_info,
+        outline,
+    ) in &uinode_query
     {
         // Skip if not visible or if size is set to zero (e.g. when a parent is set to `Display::None`)
         if !inherited_visibility.get() || uinode.is_empty() || outline.width == 0.0 {
@@ -148,7 +152,6 @@ pub fn extract_ui_text_outlines(
             max_width,
             outline,
             text_layout_info,
-            &texture_atlases,
             &mut aa_glyph_cache,
             |color, offset, position, rect| {
                 // let transform =
@@ -162,7 +165,7 @@ pub fn extract_ui_text_outlines(
             |_color, image, start, len| {
                 uinodes.push(ExtractedUiNode {
                     render_entity: commands.spawn(TemporaryRenderEntity).id(),
-                    z_order: uinode.stack_index as f32 + stack_z_offsets::TEXT,
+                    z_order: **stack_index as f32 + stack_z_offsets::TEXT,
                     image,
                     clip: clip.map(|clip| clip.clip),
                     extracted_camera_entity,
@@ -183,8 +186,6 @@ pub fn extract_2d_text_outlines(
     max_width: Res<TextOutlineMaxWidth>,
     mut extracted_sprites: ResMut<ExtractedSprites>,
     mut extracted_slices: ResMut<ExtractedSlices>,
-    texture_atlases: Extract<Res<Assets<TextureAtlasLayout>>>,
-    windows: Extract<Query<&Window, With<PrimaryWindow>>>,
     text2d_query: Extract<
         Query<(
             Entity,
@@ -202,16 +203,13 @@ pub fn extract_2d_text_outlines(
     let max_width = max_width.max_width;
     let mut start = extracted_slices.slices.len();
 
-    // TODO: Support window-independent scaling: https://github.com/bevyengine/bevy/issues/5621
-    let scale_factor = windows
-        .single()
-        .map(|window| window.resolution.scale_factor())
-        .unwrap_or(1.0);
-    let scaling = GlobalTransform::from_scale(Vec2::splat(scale_factor.recip()).extend(1.));
-
     for (main_entity, view_visibility, text_layout_info, text_bounds, anchor, global_transform, outline) in
         text2d_query.iter()
     {
+        let scale_factor = text_layout_info.scale_factor;
+        let inverse_scale_factor = scale_factor.recip();
+        let scaling = GlobalTransform::from_scale(Vec3::new(inverse_scale_factor, -inverse_scale_factor, 1.));
+
         if !view_visibility.get() || outline.width == 0.0 {
             continue;
         }
@@ -230,10 +228,9 @@ pub fn extract_2d_text_outlines(
             max_width,
             outline,
             text_layout_info,
-            &texture_atlases,
             &mut aa_slice_cache,
             |_, offset, position, rect| ExtractedSlice {
-                offset: Vec2::new(position.x, -position.y) + offset,
+                offset: Vec2::new(position.x, position.y) + offset,
                 rect,
                 size: rect.size(),
             },
@@ -249,7 +246,7 @@ pub fn extract_2d_text_outlines(
                     color,
                     image_handle_id: image,
                     flip_x: false,
-                    flip_y: false,
+                    flip_y: true,
                     kind: ExtractedSpriteKind::Slices { indices: start..(start + len) },
                 });
             },
